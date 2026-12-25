@@ -2,11 +2,14 @@
 // OneNote MCP server backed by Microsoft Graph (signed in as you, see auth.js).
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { createServer as createHttpServer } from "node:http";
+import { timingSafeEqual, randomUUID } from "node:crypto";
 import { writeFile, mkdir, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import {
-  ALLOW_DELETE, DEFAULT_NOTEBOOK, DEFAULT_SECTION, DOWNLOAD_DIR, EXPORT_DIR, READ_ONLY, RETENTION_DAYS, VERSIONING, VERSION_DIR, AUDIT_LOG,
+  ALLOW_DELETE, BASE_PATH, HTTP_HOST, HTTP_PORT, HTTP_TOKEN, INDEX_FILE, TRANSPORT, DEFAULT_NOTEBOOK, DEFAULT_SECTION, DOWNLOAD_DIR, EXPORT_DIR, READ_ONLY, RETENTION_DAYS, VERSIONING, VERSION_DIR, AUDIT_LOG,
   expandHome,
 } from "./lib/config.js";
 import { esc, getAll, graph, notFound, notImplemented, q, same } from "./lib/graph.js";
@@ -18,13 +21,17 @@ import {
   allSectionGroups, buildMultipart, copyPageManually, createPageFromHtml, findNotebook, findSectionGroup, pageSummary, patchPage,
   resolveReplaceTargets, resolveSection, setTitle, visibleSections,
 } from "./lib/onenote.js";
-import { EXT, FORMATS, convert, findBrowser, localizeResources, renderCombined, renderPage, safeName, uniquePath, writeOutput } from "./lib/export.js";
+import { EXT, FORMATS, convert, sectionUnderHeading, findBrowser, localizeResources, renderCombined, renderPage, safeName, uniquePath, writeOutput } from "./lib/export.js";
+import { INPUT_FORMATS, toBodyHtml } from "./lib/markdown.js";
+import { readTables, setCell } from "./lib/tables.js";
+import { indexSections, indexStatus, searchIndex } from "./lib/searchindex.js";
 import { listVersionedPages, listVersions, prune, readVersion, snapshotPage, snapshotSections, versionResources, versionSummary } from "./lib/versions.js";
 
 const text = (v) => ({ content: [{ type: "text", text: typeof v === "string" ? v : JSON.stringify(v, null, 2) }] });
 
 // ---- Server ----
-const server = new McpServer({ name: "onenote", version: "2.1.0" });
+const VERSION = "2.2.0";
+let server; // set by buildServer(); the HTTP transport builds one per session
 const RO = { readOnlyHint: true, openWorldHint: true };
 const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
 const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
@@ -68,6 +75,7 @@ const attachmentSchema = z
       "<object data=\"name:file1\" data-attachment=\"report.pdf\" type=\"application/pdf\"/>. Unreferenced parts are added at the end automatically."
   );
 
+const inputFormat = z.enum(INPUT_FORMATS).optional().describe("Format of the content: html (default), markdown (headings, lists, tables, code, - [ ] to-dos) or text (blank-line separated paragraphs)");
 const readFormat = z.enum(["html", "markdown", "text"]).optional().describe("html (default), markdown or text");
 
 // Snapshot a page before the server changes it. Returns a warning string if the snapshot failed.
@@ -84,6 +92,7 @@ async function snapshotBefore(page, reason, { required = false } = {}) {
 
 const withWarning = (result, warning) => (warning ? (typeof result === "string" ? `${result}\n${warning}` : { ...result, warning }) : result);
 
+function registerTools() {
 // --- Notebooks ---
 tool(
   "list_notebooks",
@@ -329,10 +338,16 @@ tool(
   "Read a page's content. format=html (default) returns OneNote HTML; set includeIds=true to get element ids (data-id/id) to target with update_page. " +
     "Tags show as data-tag (e.g. to-do, to-do:completed, important, question). Images/files show as resource URLs; save them with download_resource. " +
     "format=markdown or text returns a lighter, readable version.",
-  { pageId: z.string(), includeIds: z.boolean().optional(), format: readFormat },
+  {
+    pageId: z.string(),
+    includeIds: z.boolean().optional(),
+    format: readFormat,
+    heading: z.string().optional().describe("Return only the part under this heading (as Markdown), up to the next heading of the same or a higher level"),
+  },
   RO,
-  async ({ pageId, includeIds, format = "html" }) => {
+  async ({ pageId, includeIds, format = "html", heading }) => {
     await assertPageAllowed(pageId);
+    if (heading) return text(sectionUnderHeading(convert(await graph(`/pages/${pageId}/content`, { raw: true }), "markdown"), heading));
     const html = await graph(`/pages/${pageId}/content${includeIds && format === "html" ? "?includeIDs=true" : ""}`, { raw: true });
     return text(convert(html, format));
   }
@@ -343,9 +358,18 @@ tool(
   "Create a page. bodyHtml supports p, h1-h6, ul/ol/li, table, pre, code, b, i, u, a, img (src can be a public URL or name:<part>), " +
     "and tags via data-tag, e.g. <p data-tag=\"to-do\">Task</p>, data-tag=\"to-do:completed\", \"important\", \"question\", \"idea\", \"critical\", \"contact\", \"remember-for-later\". " +
     "Local images/files go in attachments. Use data-id=\"...\" on elements you want to update later.",
-  { title: z.string(), bodyHtml: z.string(), ...sectionTarget, attachments: attachmentSchema },
+  {
+    title: z.string(),
+    bodyHtml: z.string().optional().describe("Page body (HTML unless format says otherwise)"),
+    content: z.string().optional().describe("Alias of bodyHtml; use with format=markdown or text"),
+    format: inputFormat,
+    ...sectionTarget,
+    attachments: attachmentSchema,
+  },
   WRITE,
-  async ({ title, bodyHtml, attachments, ...target }) => {
+  async ({ title, bodyHtml: rawBody, content, format, attachments, ...target }) => {
+    if ((rawBody ?? content) === undefined) throw new Error("Provide bodyHtml (or content)");
+    const bodyHtml = toBodyHtml(rawBody ?? content, format);
     const section = await resolveSection(target, { write: true });
     checkNewPageTitle(title, section);
     const html = `<!DOCTYPE html><html><head><title>${esc(title)}</title><meta name="created" content="${new Date().toISOString()}" /></head><body>${bodyHtml}</body></html>`;
@@ -373,10 +397,12 @@ tool(
         })
       )
       .min(1),
+    format: inputFormat.describe("Format of every change's content except title replaces: html (default), markdown or text"),
     attachments: attachmentSchema,
   },
   DESTRUCTIVE,
-  async ({ pageId, changes, attachments }) => {
+  async ({ pageId, changes: rawChanges, format, attachments }) => {
+    const changes = rawChanges.map((c) => (c.target === "title" ? c : { ...c, content: toBodyHtml(c.content, format) }));
     const page = await assertPageAllowed(pageId, { write: true });
     for (const c of changes) if (c.target === "title" && c.action === "replace") checkNewPageTitle(c.content, page.section);
     const warning = await snapshotBefore(page, "before update_page");
@@ -388,10 +414,11 @@ tool(
 
 tool(
   "append_to_page",
-  "Append HTML content to the end of an existing page. A version of the page is saved first.",
-  { pageId: z.string(), html: z.string(), attachments: attachmentSchema },
+  "Append content (HTML, Markdown or plain text) to the end of an existing page. A version of the page is saved first.",
+  { pageId: z.string(), html: z.string().describe("Content to append (HTML unless format says otherwise)"), format: inputFormat, attachments: attachmentSchema },
   WRITE,
-  async ({ pageId, html, attachments }) => {
+  async ({ pageId, html: raw, format, attachments }) => {
+    const html = toBodyHtml(raw, format);
     const page = await assertPageAllowed(pageId, { write: true });
     const warning = await snapshotBefore(page, "before append_to_page");
     await patchPage(pageId, [{ target: "body", action: "append", content: html }], attachments);
@@ -477,7 +504,180 @@ if (ALLOW_DELETE) {
       return text(VERSIONING ? "Deleted. A version was saved; restore it with restore_page_version." : "Deleted.");
     }
   );
+
+  tool(
+    "move_page",
+    "Move a page to another section: copies it (with images and files) and then deletes the original. The original is only deleted after the copy succeeded, " +
+      "and a version of it is saved first. Like delete_page, it needs ONENOTE_ALLOW_DELETE=true. The moved page gets a new id and created date.",
+    {
+      pageId: z.string(),
+      toSectionId: z.string().optional(),
+      toNotebook: z.string().optional(),
+      toSection: z.string().optional(),
+      toSectionGroup: z.string().optional(),
+    },
+    DESTRUCTIVE,
+    async ({ pageId, toSectionId, toNotebook, toSection, toSectionGroup }) => {
+      const page = await assertPageAllowed(pageId, { write: true });
+      const dest = await resolveSection({ sectionId: toSectionId, notebook: toNotebook, section: toSection, sectionGroup: toSectionGroup }, { write: true });
+      if (dest.id === page.section.id) throw new Error("The page is already in that section.");
+      checkNewPageTitle(page.title, dest);
+      await snapshotBefore(page, "before move_page", { required: true });
+      const copy = await copyPageManually(pageId, dest.id);
+      await graph(`/pages/${pageId}`, { method: "DELETE" });
+      return text({ moved: true, newPageId: copy.id, title: copy.title, webUrl: copy.webUrl, oldPageId: pageId });
+    }
+  );
 }
+
+// --- Overview, recent pages, tables ---
+tool(
+  "get_notebook_toc",
+  "Table of contents for one notebook (or all): every section with its path, page count and page titles (indent level included), in one call.",
+  {
+    notebook: z.string().optional().describe("Notebook name (default: all notebooks)"),
+    maxPagesPerSection: z.number().int().min(0).max(500).optional().describe("Page titles to list per section (default 50; 0 = counts only)"),
+  },
+  RO,
+  async ({ notebook, maxPagesPerSection = 50 }) => {
+    const sections = await visibleSections(notebook || DEFAULT_NOTEBOOK || undefined);
+    const toc = [];
+    for (const s of sections) {
+      const pages = (await getAll(`/sections/${s.info.id}/pages?$select=id,title,level,order,lastModifiedDateTime&$orderby=createdDateTime asc&$top=100`))
+        .filter((p) => !isPageBlocked(p, s.info))
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      toc.push({
+        notebook: s.info.notebook,
+        section: s.info.path || s.info.name,
+        sectionId: s.info.id,
+        pageCount: pages.length,
+        pages: pages.slice(0, maxPagesPerSection).map((p) => ({ title: p.title, id: p.id, level: p.level, modified: p.lastModifiedDateTime })),
+        ...(pages.length > maxPagesPerSection && { truncated: true }),
+      });
+    }
+    return text(toc);
+  }
+);
+
+tool(
+  "recent_pages",
+  "Pages modified most recently across every notebook (or one), newest first.",
+  { notebook: z.string().optional(), limit: z.number().int().min(1).max(100).optional().describe("Default 20") },
+  RO,
+  async ({ notebook, limit = 20 }) => {
+    const byId = new Map((await visibleSections(notebook)).map((s) => [s.info.id, s.info]));
+    let pages;
+    try {
+      pages = await getAll(
+        `/pages?$select=id,title,createdDateTime,lastModifiedDateTime,links&$expand=parentSection($select=id,displayName)&$orderby=lastModifiedDateTime desc&$top=100`,
+        limit * 3 + 20
+      );
+    } catch {
+      // Graph can refuse the all-pages query on large accounts: list each section's newest pages instead.
+      pages = [];
+      for (const [id, info] of byId) {
+        const part = await getAll(
+          `/sections/${id}/pages?$select=id,title,createdDateTime,lastModifiedDateTime,links&$orderby=lastModifiedDateTime desc&$top=100`,
+          limit
+        );
+        pages.push(...part.map((p) => ({ ...p, parentSection: { id, displayName: info.name } })));
+      }
+      pages.sort((a, b) => b.lastModifiedDateTime.localeCompare(a.lastModifiedDateTime));
+    }
+    const out = [];
+    for (const p of pages) {
+      const section = byId.get(p.parentSection?.id);
+      if (!section || isPageBlocked(p, section)) continue;
+      out.push({ ...pageSummary(p), notebook: section.notebook });
+      if (out.length >= limit) break;
+    }
+    return text(out);
+  }
+);
+
+tool(
+  "read_table",
+  "Read the tables on a page as rows of cell text (with cell ids), so you can see what update_table_cell would change.",
+  { pageId: z.string(), table: z.number().int().min(0).optional().describe("Only this table (0-based)") },
+  RO,
+  async ({ pageId, table }) => {
+    await assertPageAllowed(pageId);
+    const tables = readTables(await graph(`/pages/${pageId}/content?includeIDs=true`, { raw: true }));
+    return text(
+      tables
+        .filter((t) => table === undefined || t.index === table)
+        .map((t) => ({ table: t.index, id: t.id, rows: t.rows.map((r) => r.map((c) => ({ id: c.id, text: c.text }))) }))
+    );
+  }
+);
+
+tool(
+  "update_table_cell",
+  "Change one table cell (row and column are 0-based; see read_table). The whole table is replaced with the edited copy, a version is saved first, and the result is checked afterwards.",
+  {
+    pageId: z.string(),
+    table: z.number().int().min(0).optional().describe("Which table on the page (default 0)"),
+    row: z.number().int().min(0),
+    column: z.number().int().min(0),
+    content: z.string().describe("New cell content"),
+    format: inputFormat,
+  },
+  DESTRUCTIVE,
+  async ({ pageId, table = 0, row, column, content, format }) => {
+    const page = await assertPageAllowed(pageId, { write: true });
+    const found = readTables(await graph(`/pages/${pageId}/content?includeIDs=true`, { raw: true }))[table];
+    if (!found) throw new Error(`Table ${table} not found on this page`);
+    if (!found.rows[row]?.[column]) throw new Error(`Table ${table} has no cell at row ${row}, column ${column}`);
+    if (!found.id) throw new Error("This table has no element id to replace");
+    const cell = format === "markdown" || format === "text" ? toBodyHtml(content, format).replace(/^<p>([\s\S]*)<\/p>$/, "$1") : content;
+    const edited = setCell(found.html, row, column, cell).replace(/\sid="[^"]*"/g, "");
+    // Graph has been reported to flatten tables when a table is replaced on some accounts, so a version is mandatory
+    // (when versioning is on) and the result is checked afterwards.
+    await snapshotBefore(page, "before update_table_cell", { required: true });
+    const savedId = VERSIONING ? (await listVersions(pageId))[0]?.versionId : null;
+    await patchPage(pageId, [{ target: found.id, action: "replace", content: edited }]);
+    const after = readTables(await graph(`/pages/${pageId}/content?includeIDs=true`, { raw: true }));
+    const expected = readTables(edited)[0];
+    const got = after[table];
+    const same =
+      got && got.rows.length === expected.rows.length && got.rows.every((r, i) => r.length === expected.rows[i].length) &&
+      got.rows[row][column].text === expected.rows[row][column].text;
+    if (!same) {
+      throw new Error(
+        `The table no longer looks as expected after the change (Graph may have flattened it).` +
+          (savedId ? ` The previous page was saved as version ${savedId}: restore it with restore_page_version.` : "")
+      );
+    }
+    return text(`Updated row ${row}, column ${column} of table ${table}.`);
+  }
+);
+
+// --- Full-text search (local index of page bodies) ---
+tool(
+  "search_content",
+  "Search inside page bodies (not just titles) using the local full-text index; every word must match, the last as a prefix. Results carry a snippet with matches in [brackets]. " +
+    "Build or refresh the index first with index_pages (or `npm run index`, which can be scheduled).",
+  { query: z.string(), notebook: z.string().optional(), limit: z.number().int().min(1).max(100).optional().describe("Default 20") },
+  RO,
+  async ({ query, notebook, limit = 20 }) => {
+    const status = await indexStatus();
+    if (!status.pages) throw new Error("The search index is empty. Run index_pages (or `npm run index`) first.");
+    return text({ indexedPages: status.pages, results: await searchIndex(query, { notebook, limit }) });
+  }
+);
+
+tool(
+  "index_pages",
+  "Build or refresh the local full-text index used by search_content: in one section, one notebook, or everywhere (no arguments). " +
+    "Only pages that changed since they were last indexed are downloaded. The index is stored on this machine in the data folder.",
+  { ...sectionTarget, force: z.boolean().optional().describe("Re-download every page, not just changed ones") },
+  WRITE,
+  async ({ force, ...target }) => {
+    const sections = target.sectionId || target.section ? [{ info: await resolveSection(target) }] : await visibleSections(target.notebook);
+    const complete = !target.sectionId && !target.section && !target.notebook;
+    return text({ ...(await indexSections(sections, { force, complete })), indexFile: INDEX_FILE });
+  }
+);
 
 // --- Export ---
 const formatSchema = z.enum(FORMATS).describe("markdown, html, text, json or pdf (pdf needs Chrome, Edge, Chromium or Brave installed)");
@@ -530,25 +730,11 @@ tool(
   }
 );
 
-tool(
-  "export_section",
-  "Export every page in a section to local files as Markdown, HTML, plain text, JSON or PDF. By default each page gets its own file in a folder " +
-    "named after the section (with an index for markdown/html); combine=true writes one file with all pages. Pages blocked by the guardrail are left out.",
-  {
-    ...sectionTarget,
-    format: formatSchema,
-    resources: resourcesSchema,
-    combine: z.boolean().optional().describe("One file for the whole section instead of one per page"),
-    outputDir: z.string().optional().describe("Folder to create the export in. Defaults to ONENOTE_EXPORT_DIR"),
-  },
-  WRITE,
-  async ({ format, resources, combine = false, outputDir, ...target }) => {
-    const section = await resolveSection(target);
+async function exportSectionTo(section, { format, resources, combine, base }) {
     const listed = await getAll(
       `/sections/${section.id}/pages?$select=id,title,createdDateTime,lastModifiedDateTime,order,links&$orderby=createdDateTime asc&$top=100`
     );
     const pages = listed.filter((p) => !isPageBlocked(p, section)).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-    const base = outputDir ? expandHome(outputDir) : EXPORT_DIR;
     const ext = EXT[format];
     const mode = resourceMode(format, resources);
     const meta = (p) =>
@@ -571,7 +757,7 @@ tool(
         }
       }
       const bytes = await writeOutput(out, renderCombined(section, rendered, format), format);
-      return text({ saved: out, format, pages: rendered.length, bytes, resources: resourceCount, failedPages });
+      return { saved: out, format, pages: rendered.length, bytes, resources: resourceCount, failedPages };
     }
 
     const dir = await uniquePath(join(base, safeName(section.name)));
@@ -598,7 +784,60 @@ tool(
             `<h1>${esc(section.name)}</h1><ol>${files.map((f) => `<li><a href="${link(f)}">${esc(f.title)}</a></li>`).join("")}</ol></body></html>\n`;
       await writeOutput(join(dir, `index${ext}`), index, format);
     }
-    return text({ saved: dir, format, pages: files.length, resources: resourceCount, failedPages });
+  return { saved: dir, format, pages: files.length, resources: resourceCount, failedPages };
+}
+
+tool(
+  "export_section",
+  "Export every page in a section to local files as Markdown, HTML, plain text, JSON or PDF. By default each page gets its own file in a folder " +
+    "named after the section (with an index for markdown/html); combine=true writes one file with all pages. Pages blocked by the guardrail are left out.",
+  {
+    ...sectionTarget,
+    format: formatSchema,
+    resources: resourcesSchema,
+    combine: z.boolean().optional().describe("One file for the whole section instead of one per page"),
+    outputDir: z.string().optional().describe("Folder to create the export in. Defaults to ONENOTE_EXPORT_DIR"),
+  },
+  WRITE,
+  async ({ format, resources, combine = false, outputDir, ...target }) => {
+    const section = await resolveSection(target);
+    return text(await exportSectionTo(section, { format, resources, combine, base: outputDir ? expandHome(outputDir) : EXPORT_DIR }));
+  }
+);
+
+tool(
+  "export_notebook",
+  "Back up a whole notebook to local files: one folder per section (grouped by section group) as Markdown, HTML, plain text, JSON or PDF. " +
+    "Sections and pages blocked by the guardrail are left out.",
+  {
+    notebook: z.string().optional().describe("Notebook name (defaults to ONENOTE_DEFAULT_NOTEBOOK)"),
+    format: formatSchema,
+    resources: resourcesSchema,
+    outputDir: z.string().optional().describe("Folder to create the export in. Defaults to ONENOTE_EXPORT_DIR"),
+  },
+  WRITE,
+  async ({ notebook, format, resources, outputDir }) => {
+    notebook ||= DEFAULT_NOTEBOOK;
+    if (!notebook) throw new Error("Provide notebook (or set ONENOTE_DEFAULT_NOTEBOOK)");
+    const sections = await visibleSections(notebook);
+    if (!sections.length) throw new Error(`Notebook "${notebook}" not found or has no sections`);
+    const root = await uniquePath(join(outputDir ? expandHome(outputDir) : EXPORT_DIR, safeName(notebook)));
+    const results = [];
+    for (const s of sections) {
+      const rel = (s.info.path || s.info.name).split("/").slice(1, -1).map((n) => safeName(n));
+      try {
+        results.push(await exportSectionTo(s.info, { format, resources, combine: false, base: join(root, ...rel) }));
+      } catch (e) {
+        results.push({ section: s.info.name, error: e.message.slice(0, 200) });
+      }
+    }
+    return text({
+      saved: root,
+      format,
+      sections: results.length,
+      pages: results.reduce((n, r) => n + (r.pages || 0), 0),
+      failed: results.filter((r) => r.error || r.failedPages?.length),
+    });
   }
 );
 
@@ -703,6 +942,12 @@ tool(
     text({
       readOnly: READ_ONLY,
       deleteEnabled: ALLOW_DELETE && !READ_ONLY,
+      version: VERSION,
+      platform: process.platform,
+      node: process.version,
+      transport: TRANSPORT,
+      graphBase: BASE_PATH,
+      searchIndex: INDEX_FILE,
       defaultNotebook: DEFAULT_NOTEBOOK || null,
       defaultSection: DEFAULT_SECTION || null,
       downloadDir: DOWNLOAD_DIR,
@@ -720,7 +965,70 @@ tool(
     })
 );
 
+}
+
+function buildServer() {
+  server = new McpServer({ name: "onenote", version: VERSION });
+  registerTools();
+  return server;
+}
+
 // Age out old versions in the background; never blocks startup.
 if (VERSIONING) prune().catch(() => {});
 
-await server.connect(new StdioServerTransport());
+if (TRANSPORT === "http") {
+  await startHttp();
+} else {
+  await buildServer().connect(new StdioServerTransport());
+}
+
+// ---- Streamable HTTP (ONENOTE_TRANSPORT=http): localhost only unless you say otherwise, always behind a bearer token ----
+async function startHttp() {
+  if (!HTTP_TOKEN) {
+    console.error("ONENOTE_TRANSPORT=http needs ONENOTE_HTTP_TOKEN (a long random secret clients send as `Authorization: Bearer <token>`).");
+    process.exit(1);
+  }
+  const wanted = Buffer.from(`Bearer ${HTTP_TOKEN}`);
+  const sessions = new Map();
+  const loopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(HTTP_HOST);
+  const allowedHosts = new Set([`${HTTP_HOST}:${HTTP_PORT}`, `localhost:${HTTP_PORT}`, `127.0.0.1:${HTTP_PORT}`, `[::1]:${HTTP_PORT}`]);
+  const fail = (res, code, message) => {
+    res.writeHead(code, { "Content-Type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message }, id: null }));
+  };
+  const readBody = async (req) => {
+    const chunks = [];
+    let size = 0;
+    for await (const c of req) {
+      size += c.length;
+      if (size > 10 * 1024 * 1024) throw new Error("Request too large");
+      chunks.push(c);
+    }
+    return chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined;
+  };
+
+  const http = createHttpServer(async (req, res) => {
+    try {
+      // DNS-rebinding guard: a browser page on another site can't make us answer for a different Host.
+      if (loopback && !allowedHosts.has((req.headers.host || "").toLowerCase())) return fail(res, 403, "Host not allowed");
+      const got = Buffer.from(req.headers.authorization || "");
+      if (got.length !== wanted.length || !timingSafeEqual(got, wanted)) return fail(res, 401, "Missing or wrong bearer token");
+      if (new URL(req.url, "http://x").pathname !== "/mcp") return fail(res, 404, "Use /mcp");
+      const sid = req.headers["mcp-session-id"];
+      let transport = sid && sessions.get(sid);
+      const body = req.method === "POST" ? await readBody(req) : undefined;
+      if (!transport) {
+        if (sid || req.method !== "POST" || body?.method !== "initialize") return fail(res, 400, "Send an initialize request first (no valid session)");
+        transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => randomUUID(),
+          onsessioninitialized: (id) => sessions.set(id, transport),
+        });
+        transport.onclose = () => transport.sessionId && sessions.delete(transport.sessionId);
+        await buildServer().connect(transport);
+      }
+      await transport.handleRequest(req, res, body);
+    } catch (e) {
+      if (!res.headersSent) fail(res, 500, String(e.message).slice(0, 200));
+    }
+  });
+  http.listen(HTTP_PORT, HTTP_HOST, () => console.error(`onenote-mcp ${VERSION} listening on http://${HTTP_HOST}:${HTTP_PORT}/mcp`));
+}

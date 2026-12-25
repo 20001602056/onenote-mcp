@@ -1,35 +1,57 @@
 // Microsoft sign-in via device code flow.
 // Tokens are kept in the macOS Keychain, or in a 0600 file on other platforms.
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { platformPaths } from "./lib/paths.js";
 
 // Microsoft's public "Microsoft Graph Command Line Tools" client — no app registration needed.
 const CLIENT_ID = process.env.ONENOTE_CLIENT_ID || "14d82eec-204b-4c2f-b7e8-296a70dab67e";
 // "consumers" = personal Microsoft accounts. Use "organizations", "common" or a tenant id for work/school accounts.
 const TENANT = process.env.ONENOTE_TENANT || "consumers";
 const AUTHORITY = `https://login.microsoftonline.com/${TENANT}/oauth2/v2.0`;
-const SCOPE = "Notes.ReadWrite User.Read offline_access";
+const SCOPE = process.env.ONENOTE_SCOPES?.trim() || "Notes.ReadWrite User.Read offline_access";
 const KC_SERVICE = "onenote-mcp";
 const KC_ACCOUNT = "graph-token";
+const PATHS = platformPaths();
 const USE_KEYCHAIN = process.platform === "darwin" && !process.env.ONENOTE_TOKEN_FILE;
-const TOKEN_FILE =
-  process.env.ONENOTE_TOKEN_FILE || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "onenote-mcp", "tokens.json");
-const STORE_NAME = USE_KEYCHAIN ? `macOS Keychain (service: ${KC_SERVICE})` : TOKEN_FILE;
+const TOKEN_FILE = process.env.ONENOTE_TOKEN_FILE || join(PATHS.configDir, "tokens.json");
+const LEGACY_TOKEN_FILE = join(PATHS.legacyConfigDir, "tokens.json");
+// Linux: the desktop keyring through `secret-tool` (libsecret), only when ONENOTE_TOKEN_STORE=keyring. Off by default because cron and
+// systemd jobs (e.g. scheduled snapshots) usually can't reach an unlocked keyring.
+const onPath = (cmd) => (process.env.PATH || "").split(delimiter).some((d) => d && existsSync(join(d, cmd)));
+const USE_SECRET_TOOL =
+  process.platform === "linux" && !process.env.ONENOTE_TOKEN_FILE && process.env.ONENOTE_TOKEN_STORE === "keyring" && onPath("secret-tool");
+const STORE_NAME = USE_KEYCHAIN ? `macOS Keychain (service: ${KC_SERVICE})` : USE_SECRET_TOOL ? "the system keyring (secret-tool)" : TOKEN_FILE;
+
+function readTokenFile() {
+  for (const f of [TOKEN_FILE, ...(TOKEN_FILE === LEGACY_TOKEN_FILE || process.env.ONENOTE_TOKEN_FILE ? [] : [LEGACY_TOKEN_FILE])]) {
+    try {
+      return JSON.parse(readFileSync(f).toString());
+    } catch {
+      // try the next location
+    }
+  }
+  return null;
+}
 
 function loadTokens() {
   try {
-    const raw = USE_KEYCHAIN
-      ? execFileSync("security", ["find-generic-password", "-s", KC_SERVICE, "-a", KC_ACCOUNT, "-w"], {
-          stdio: ["ignore", "pipe", "ignore"],
-        })
-      : readFileSync(TOKEN_FILE);
-    return JSON.parse(raw.toString());
+    if (USE_KEYCHAIN) {
+      return JSON.parse(execFileSync("security", ["find-generic-password", "-s", KC_SERVICE, "-a", KC_ACCOUNT, "-w"], { stdio: ["ignore", "pipe", "ignore"] }).toString());
+    }
+    if (USE_SECRET_TOOL) {
+      try {
+        return JSON.parse(execFileSync("secret-tool", ["lookup", "service", KC_SERVICE, "account", KC_ACCOUNT], { stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).toString());
+      } catch {
+        // nothing in the keyring (or no keyring session): fall back to the file
+      }
+    }
   } catch {
     return null;
   }
+  return readTokenFile();
 }
 
 function saveTokens(t) {
@@ -42,9 +64,25 @@ function saveTokens(t) {
     execFileSync("security", ["add-generic-password", "-U", "-s", KC_SERVICE, "-a", KC_ACCOUNT, "-w", data]);
     return;
   }
+  if (USE_SECRET_TOOL) {
+    try {
+      execFileSync("secret-tool", ["store", "--label=onenote-mcp", "service", KC_SERVICE, "account", KC_ACCOUNT], { input: data, stdio: ["pipe", "ignore", "ignore"], timeout: 10_000 });
+      return;
+    } catch {
+      // headless machine without a keyring: use the file
+    }
+  }
   mkdirSync(dirname(TOKEN_FILE), { recursive: true, mode: 0o700 });
   writeFileSync(TOKEN_FILE, data, { mode: 0o600 });
   chmodSync(TOKEN_FILE, 0o600);
+  if (process.platform === "win32") {
+    // chmod does nothing on Windows: drop inherited permissions and keep only the current user.
+    try {
+      execFileSync("icacls", [TOKEN_FILE, "/inheritance:r", "/grant:r", `${process.env.USERNAME}:F`], { stdio: "ignore" });
+    } catch {
+      // %APPDATA% is already private to the user profile
+    }
+  }
 }
 
 async function tokenRequest(params) {
@@ -87,7 +125,15 @@ async function login() {
   throw new Error("Sign-in code expired. Run login again.");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv[2] === "login") {
+const isMain = (() => {
+  try {
+    return !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain && process.argv[2] === "login") {
   login().catch((e) => {
     console.error(e.message);
     process.exit(1);
