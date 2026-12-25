@@ -2,6 +2,7 @@
 //   ONENOTE_TEST_NOTEBOOK="My Notebook" ONENOTE_TEST_SECTION="Quick Notes" npm run test:read
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { fileURLToPath } from "node:url";
 
 export const NOTEBOOK = process.env.ONENOTE_TEST_NOTEBOOK;
 export const SECTION = process.env.ONENOTE_TEST_SECTION;
@@ -17,8 +18,8 @@ export async function connect(name = "test") {
   const c = new Client({ name, version: "1" });
   await c.connect(
     new StdioClientTransport({
-      command: "node",
-      args: [new URL("../server.js", import.meta.url).pathname],
+      command: process.execPath,
+      args: [fileURLToPath(new URL("../server.js", import.meta.url))],
       env: { ...process.env },
     })
   );

@@ -1,12 +1,12 @@
 {
   "name": "onenote-mcp",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
   "description": "OneNote MCP server for Claude and other MCP clients (Microsoft Graph, device-code sign-in, no app registration)",
   "license": "MIT",
   "engines": {
-    "node": ">=18"
+    "node": ">=26"
   },
   "bin": {
     "onenote-mcp": "./server.js",
@@ -20,10 +20,15 @@
     "test:guardrail": "node test/guardrail-test.mjs",
     "test:features": "node test/feature-test.mjs",
     "snapshot": "node snapshot.js",
-    "test:convert": "node test/convert-test.mjs"
+    "test:convert": "node test/convert-test.mjs",
+    "test:new": "node test/new-features-test.mjs",
+    "test:smoke": "node test/smoke-test.mjs",
+    "test:offline": "node test/convert-test.mjs && node test/smoke-test.mjs",
+    "index": "node snapshot.js --index"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.1",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "marked": "^18.4.4",
     "turndown": "^7.2.5",
     "zod": "^4.6.7"
   }

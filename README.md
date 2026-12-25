@@ -7,6 +7,9 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server that lets Cla
 - **Guardrail:** block sections, section groups or pages from every tool, or make them read-only. Rules match ids, names (with wildcards) or paths.
 - **Export:** pages and whole sections to Markdown, HTML, plain text, JSON or PDF, with their images and files.
 - **Versioning:** a snapshot of each page is saved before every change and on a schedule, kept for 30 days, and can be restored with images and files.
+- **Search inside pages:** a local full-text index (SQLite FTS5) finds words in page bodies, which Microsoft Graph can't do. The guardrail is applied at query time.
+- **Markdown in, Markdown out:** create and edit pages from Markdown, plain text or HTML; edit table cells; tick to-dos.
+- **Windows, Linux and macOS**, on Node.js 26 (current LTS). Optional HTTP transport for clients that can't spawn a process.
 - **Safety switches:** read-only mode, page deletion that stays off unless you turn it on, and an optional audit log.
 
 ## Tools
@@ -32,11 +35,18 @@ Each tool tells your MCP client whether it only reads, writes, or can destroy co
 | `list_pages` | Pages in a section, with indent level and order; choose sort order and limit |
 | `search_pages` | Search page titles in one section, one notebook, or everywhere |
 | `get_page` | Page details: section, notebook, links and a short text preview |
-| `read_page` | Full page as HTML (optionally with element ids for precise edits), Markdown or plain text |
-| `create_page` | New page from HTML, with tags, web images and local images/files |
-| `update_page` | Edit in place: rename, replace/insert/append/prepend at any element, tick to-dos, add attachments (saves a version first) |
-| `append_to_page` | Append HTML (and attachments) to the end of a page (saves a version first) |
+| `read_page` | Full page as HTML (optionally with element ids for precise edits), Markdown or plain text, or just the part under one `heading` |
+| `search_content` | Search inside page bodies with the local full-text index (snippets, guardrail-filtered) |
+| `index_pages` | Build or refresh that index (only changed pages are downloaded) |
+| `get_notebook_toc` | Table of contents: sections, page counts and page titles in one call |
+| `recent_pages` | Most recently modified pages across notebooks |
+| `create_page` | New page from HTML, Markdown or plain text, with tags, web images and local images/files |
+| `read_table` | Tables on a page as rows of cell text, with cell ids |
+| `update_table_cell` | Change one table cell (replaces the table; saves a version first) |
+| `update_page` | Edit in place (HTML, Markdown or text): rename, replace/insert/append/prepend at any element, tick to-dos, add attachments (saves a version first) |
+| `append_to_page` | Append HTML, Markdown or text (and attachments) to the end of a page (saves a version first) |
 | `copy_page` | Copy a page with its images and files to another section (copy + delete = move) |
+| `move_page` | Move a page to another section: copy, then delete the original (only when `ONENOTE_ALLOW_DELETE=true`) |
 | `delete_page` | Delete a page (only when `ONENOTE_ALLOW_DELETE=true`; saves a version first and refuses if it can't) |
 | `download_resource` | Save an image or attached file from a page to disk |
 | `get_operation` | Check a background copy (work/school accounts) |
@@ -47,6 +57,7 @@ Each tool tells your MCP client whether it only reads, writes, or can destroy co
 | Tool | What it does |
 |---|---|
 | `export_page` | Save a page as Markdown, HTML, text, JSON or PDF, with its images and files |
+| `export_notebook` | Back up a whole notebook: a folder per section, in any export format |
 | `export_section` | Save every page in a section, one file per page (plus an index) or one combined file |
 
 **Versions**
@@ -62,6 +73,7 @@ Sections are identified by `sectionId`, or by `notebook` + `section` names (+ `s
 
 ### Page content tips
 
+- **Markdown and text:** pass `format: "markdown"` (headings, lists, tables, code, `- [ ]` to-dos) or `format: "text"` (blank-line separated paragraphs) to `create_page` (use `content`), `append_to_page` and `update_page`. HTML stays the default.
 - **Tags:** `<p data-tag="to-do">Buy milk</p>`. Other tags: `to-do:completed`, `important`, `question`, `idea`, `critical`, `contact`, `remember-for-later`, `definition`, `highlight`, and more.
 - **Ticking a to-do:** give the line a `data-id` when you create it, then `update_page` with `{target: "#my-id", action: "replace", content: "<p data-tag=\"to-do:completed\" data-id=\"my-id\">Done</p>"}`.
 - **Images from the web:** `<img src="https://..." />`. OneNote downloads and embeds them.
@@ -110,7 +122,7 @@ Each version stores the page HTML plus its images and files, so `restore_page_ve
 
 **Retention:** versions older than `ONENOTE_VERSION_RETENTION_DAYS` (default 30) are deleted on each snapshot run and when the server starts. The newest version of a page that still exists is always kept, because it matches the page as it is now. Versions of deleted pages age out fully after 30 days.
 
-**Where:** `~/.local/share/onenote-mcp/versions` (or `$XDG_DATA_HOME/onenote-mcp/versions`, or `ONENOTE_VERSION_DIR`). Folders are `0700` and files `0600`, but the content is not encrypted, so treat this folder like the notebook itself. Blocked sections and pages are never snapshotted.
+**Where:** `<data dir>/versions` (see Configuration; override with `ONENOTE_VERSION_DIR`). Folders are `0700` and files `0600`, but the content is not encrypted, so treat this folder like the notebook itself. Blocked sections and pages are never snapshotted.
 
 ### Scheduling snapshots
 
@@ -141,13 +153,23 @@ Each version stores the page HTML plus its images and files, so `restore_page_ve
 0 * * * * ONENOTE_BLOCKED_SECTIONS="Credentials,0-ABC123...!12345" /usr/bin/node /absolute/path/to/onenote-mcp/snapshot.js >> ~/.onenote-mcp-snapshot.log 2>&1
 ```
 
-**Windows:** create a Task Scheduler task that runs `node C:\path\to\onenote-mcp\snapshot.js` hourly.
+**Windows (Task Scheduler)**, hourly, in PowerShell:
+
+```powershell
+schtasks /Create /SC HOURLY /TN "onenote-mcp snapshot" /TR "node C:\path\to\onenote-mcp\snapshot.js"
+```
+
+Guardrail variables must exist in the task's environment (set them with `setx` first, or wrap the command in a `.cmd` file that sets them).
+
+**Linux (systemd user timer)**: `~/.config/systemd/user/onenote-snapshot.service` with `ExecStart=/usr/bin/node /absolute/path/to/onenote-mcp/snapshot.js` (add `Environment=ONENOTE_BLOCKED_SECTIONS=...`), and `onenote-snapshot.timer` with `OnCalendar=hourly` and `Persistent=true`; then `systemctl --user enable --now onenote-snapshot.timer`.
+
+`npm run index` refreshes the full-text search index the same way (`snapshot.js --index`).
 
 The first run downloads every page; later runs only fetch pages that changed.
 
 ## Requirements
 
-- Node.js 18 or newer
+- Node.js 26 or newer (the current LTS; `.nvmrc` is included). Windows 10/11, macOS and Linux are supported.
 - A Microsoft account with OneNote (personal accounts work out of the box; see [Work or school accounts](#work-or-school-accounts))
 
 ## Installation
@@ -173,7 +195,8 @@ Where the tokens are stored:
 | Platform | Location |
 |---|---|
 | macOS | Keychain, service `onenote-mcp` |
-| Linux / Windows | `~/.config/onenote-mcp/tokens.json` (or `$XDG_CONFIG_HOME/onenote-mcp/tokens.json`), readable only by you |
+| Linux | `~/.config/onenote-mcp/tokens.json` (or `$XDG_CONFIG_HOME/...`), mode `0600`. Opt in to the desktop keyring (`secret-tool`, libsecret) with `ONENOTE_TOKEN_STORE=keyring`; scheduled jobs under cron or systemd often can't reach it |
+| Windows | `%APPDATA%\onenote-mcp\tokens.json`, restricted to your user with `icacls` (tokens saved by older versions in `~/.config` are still read) |
 
 Run `npm run login` again whenever the session expires.
 
@@ -190,6 +213,10 @@ echo "$(pwd)/server.js"
 ```bash
 claude mcp add --scope user onenote -- node /absolute/path/to/onenote-mcp/server.js
 ```
+
+On Windows (PowerShell) use a Windows path: `claude mcp add --scope user onenote -- node C:\Users\you\onenote-mcp\server.js`.
+
+**Over HTTP** (for clients that can't start a process): set `ONENOTE_TRANSPORT=http` and `ONENOTE_HTTP_TOKEN` (a long random secret), start `node server.js`, and point the client at `http://127.0.0.1:3333/mcp` with the header `Authorization: Bearer <token>`. It listens on localhost only by default and rejects other `Host` headers. Don't expose it to a network without TLS in front.
 
 **Claude Desktop**: add this to `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/`, Windows: `%APPDATA%\Claude\`), then restart Claude Desktop:
 
@@ -232,7 +259,14 @@ All settings are environment variables. Set them in your MCP client's server con
 | `ONENOTE_CHROME_PATH` | auto-detected | Chrome/Edge/Chromium/Brave executable for PDF export |
 | `ONENOTE_VERSIONING` | `true` | `false` turns off snapshots and hides the version tools |
 | `ONENOTE_VERSION_RETENTION_DAYS` | `30` | How long versions are kept |
-| `ONENOTE_VERSION_DIR` | `~/.local/share/onenote-mcp/versions` | Where versions are stored |
+| `ONENOTE_VERSION_DIR` | `<data dir>/versions` | Where versions are stored. Data dir: `%LOCALAPPDATA%\onenote-mcp` on Windows, `$XDG_DATA_HOME/onenote-mcp` or `~/.local/share/onenote-mcp` elsewhere |
+| `ONENOTE_INDEX_FILE` | `<data dir>/search-index.sqlite` | Where the full-text index is stored (it contains page text; keep it private) |
+| `ONENOTE_TRANSPORT` | `stdio` | `http` serves streamable HTTP at `/mcp` instead |
+| `ONENOTE_HTTP_HOST` / `ONENOTE_HTTP_PORT` | `127.0.0.1` / `3333` | Where the HTTP transport listens |
+| `ONENOTE_HTTP_TOKEN` | *(required for http)* | Bearer token clients must send |
+| `ONENOTE_BASE_PATH` | `me/onenote` | Graph location, e.g. `groups/<group id>/onenote` or `sites/<site id>/onenote` for team notebooks (work/school accounts; sign in with a `ONENOTE_SCOPES` that allows them, e.g. `Notes.ReadWrite.All`) |
+| `ONENOTE_SCOPES` | `Notes.ReadWrite User.Read offline_access` | Permissions requested at sign-in |
+| `ONENOTE_TOKEN_STORE` | `file` | `keyring` stores tokens in the Linux desktop keyring (`secret-tool`) |
 | `ONENOTE_TENANT` | `consumers` | Sign-in authority: `consumers` (personal), `organizations`, `common`, or a tenant id |
 | `ONENOTE_CLIENT_ID` | Graph CLI public client | Use your own app registration instead |
 | `ONENOTE_TOKEN_FILE` | see above | Store tokens in this file (also on macOS, instead of the Keychain) |
@@ -287,9 +321,11 @@ The tests talk to your real OneNote, so point them at a notebook and section you
 ```bash
 export ONENOTE_TEST_NOTEBOOK="My Notebook"
 export ONENOTE_TEST_SECTION="Quick Notes"
+# PowerShell: $env:ONENOTE_TEST_NOTEBOOK = "My Notebook"; $env:ONENOTE_TEST_SECTION = "Quick Notes"
 
-npm run test:convert     # offline: Markdown/text conversion and guardrail rules (no sign-in needed)
+npm run test:offline     # no sign-in needed: conversion, guardrail, platform paths, search index, stdio + HTTP smoke test (CI runs this on Ubuntu, Windows and macOS)
 npm run test:read        # lists tools, notebooks and pages in the section
+npm run test:new         # v2.2 tools live: Markdown pages, table edit, index + search, TOC, recent, export_notebook (ONENOTE_ALLOW_DELETE=true to clean up)
 npm run test:write       # creates a "Test from onenote-mcp" page (delete it afterwards)
 
 # full test of every page tool: create, tags, attachments, edits, download, copy, export in every
@@ -303,7 +339,7 @@ ONENOTE_BLOCKED_SECTIONS="Credentials,0-ABC123...!12345" npm run test:guardrail
 
 ## Revoke access
 
-- Delete the tokens: on macOS, remove the `onenote-mcp` item in Keychain Access; elsewhere, delete `~/.config/onenote-mcp/tokens.json`.
+- Delete the tokens: on macOS, remove the `onenote-mcp` item in Keychain Access; on Linux, `secret-tool clear service onenote-mcp account graph-token` and delete `~/.config/onenote-mcp/tokens.json`; on Windows, delete `%APPDATA%\onenote-mcp\tokens.json`.
 - Remove the app's consent at https://account.live.com/consent/Manage (personal accounts) or https://myapps.microsoft.com (work/school).
 
 ## License
